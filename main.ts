@@ -1,29 +1,31 @@
 // Orbital Oddities — entrypoint for the make.fun grader.
 //
 // The grader runs this file with Node 22+ and passes one argument: the
-// directory the finished dossier should be written into. Everything the
-// entry ships lives next to this file (the game/ folder and the
-// screenshots/ folder), so the job here is a faithful, deterministic copy
-// of those two trees plus a small JSON manifest describing them.
+// directory the finished dossier should be written into (outside the
+// grader, MAKEFUN_OUTPUT_DIR stands in when no argument is given).
+// Everything the entry ships lives next to this file (the game/ folder
+// and the screenshots/ folder), so the job here is a faithful,
+// deterministic copy of those two trees, then dossier.json written by
+// the vendored make.fun library (vendor/makefun-game.ts) — the same
+// library the gate rebuilds the dossier with, so the bytes match.
 //
 // Two properties matter for grading and are deliberate:
 //   * The output directory is never deleted or emptied. On the grader it
 //     can be a mount point, so we only create directories and overwrite
 //     files in place.
-//   * Output is byte-identical between runs: file order is sorted, the
-//     manifest carries no timestamps, and copied bytes are copied raw.
+//   * Output is byte-identical between runs: file order is sorted and
+//     copied bytes are copied raw; buildDossier is deterministic.
 
 import { copyFileSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildDossier, DossierError, type DossierCaps } from "./vendor/makefun-game.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const outDir = resolve(process.argv[2] ?? "out");
-
-type ShippedFile = { path: string; bytes: number };
+const outDir = resolve(process.argv[2] ?? process.env.MAKEFUN_OUTPUT_DIR ?? "out");
 
 // Walk a source folder recursively, returning repo-relative paths in a
-// stable sorted order so the manifest never depends on filesystem order.
+// stable sorted order so copying never depends on filesystem order.
 function listFiles(root: string, folder: string): string[] {
   const found: string[] = [];
   const walk = (dir: string): void => {
@@ -37,59 +39,43 @@ function listFiles(root: string, folder: string): string[] {
   return found.sort();
 }
 
-// Copy one shipped tree into the output, creating folders as needed and
-// recording each file for the manifest.
-function copyTree(folder: string, manifest: ShippedFile[]): void {
-  for (const rel of listFiles(here, folder)) {
+// Copy one shipped tree into the output, creating folders as needed.
+function copyTree(folder: string): number {
+  const files = listFiles(here, folder);
+  for (const rel of files) {
     const dest = join(outDir, rel);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(join(here, rel), dest);
-    manifest.push({ path: rel.split("\\").join("/"), bytes: statSync(dest).size });
   }
+  return files.length;
 }
 
-// The dossier the judges read: what the game is, how to play it, and the
-// exact inventory of files this run produced. Written with fixed key
-// order and two-space indent so reruns are byte-identical.
-function buildDossier(files: ShippedFile[]): string {
-  const dossier = {
-    title: "Orbital Oddities — Spot the Difference on the Space Station",
-    summary:
-      "A procedural Canvas 2D spot-the-difference game set aboard a space station. " +
-      "Three hand-drawn-by-code scenes (Observation Deck, Rocket Hangar, Hydroponic Garden) " +
-      "each hide nine deliberate changes between two side-by-side pictures. Click either " +
-      "picture to mark a find; wrong clicks cost five seconds, hints are limited, and " +
-      "combos, a countdown, star ratings and synthesized WebAudio sounds keep the hunt tense.",
-    how_to_play: [
-      "Open game/index.html in any desktop browser — no build step, no network.",
-      "Compare the ORIGINAL (left) and CHANGED (right) pictures and click where they differ.",
-      "Found differences get a green ring and check badge in both pictures.",
-      "Wrong clicks cost 5 seconds and break your combo. H = hint (3 per level, -40 pts),",
-      "P = pause, R = restart level, M = mute. Clear all three levels for the trophy screen.",
-    ],
-    features: [
-      "3 levels, 9 differences each, fully procedural Canvas 2D art (no image assets)",
-      "Click either panel; nearest-hotspot resolution for overlapping differences",
-      "Timer per level, score with combo multiplier, 1-3 star rating, time bonus",
-      "Limited pulsing-ring hints, pause/restart/mute, synthesized sound effects",
-      "Large HUD (found/left/time/score) readable in downscaled screenshots",
-    ],
-    entry: "game/index.html",
-    screenshots: files.filter((f) => f.path.startsWith("screenshots/")).map((f) => f.path),
-    files,
-  };
-  return JSON.stringify(dossier, null, 2) + "\n";
-}
+// The scorer's own caps, exactly as the kit starter passes them: only
+// text_max_bytes shapes the dossier bytes; the others refuse an entry
+// the scorer would refuse (more than 4 screenshots or one over 256 KiB;
+// more than 993 files in game/ or 48 MiB of game files in all, or a
+// path under game/ over 1000 bytes).
+const caps: DossierCaps = {
+  text_max_bytes: 163840,
+  screenshots: { max: 4, max_bytes: 262144 },
+  game_max_files: 993,
+  game_max_bytes: 50331648,
+  game_path_max_bytes: 1000,
+};
 
 function main(): void {
   mkdirSync(outDir, { recursive: true });
-  const manifest: ShippedFile[] = [];
-  copyTree("game", manifest);
-  copyTree("screenshots", manifest);
-  manifest.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  writeFileSync(join(outDir, "dossier.json"), buildDossier(manifest));
+  const copied = copyTree("game") + copyTree("screenshots");
+  try {
+    writeFileSync(join(outDir, "dossier.json"), buildDossier(outDir, caps));
+  } catch (err) {
+    if (!(err instanceof DossierError)) throw err;
+    console.error("main.ts: no dossier.json written: " + err.message);
+    process.exitCode = 1;
+    return;
+  }
   console.log(
-    "Orbital Oddities: wrote " + manifest.length + " files + dossier.json to " + outDir,
+    "Orbital Oddities: wrote " + copied + " files + dossier.json to " + outDir,
   );
 }
 
